@@ -11,9 +11,9 @@ export const hospitalRoutingRoutes = Router();
 
 hospitalRoutingRoutes.use(authenticate, authorize(Role.HOSPITAL_STAFF));
 
-hospitalRoutingRoutes.get("/", asyncHandler(controller.listPending));
+hospitalRoutingRoutes.get("/requests/pending", asyncHandler(controller.listPending));
 hospitalRoutingRoutes.post(
-  "/:id/respond",
+  "/requests/:id/respond",
   validate({ params: requestIdParamsSchema, body: respondSchema }),
   asyncHandler(controller.respond),
 );

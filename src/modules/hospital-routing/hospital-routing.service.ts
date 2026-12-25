@@ -125,10 +125,11 @@ export async function respond(
     if (count === 0) throw new AppError(409, "Request already answered");
 
     if (input.accept) {
-      await tx.emergencySession.update({
-        where: { id: request.sessionId },
+      const updated = await tx.emergencySession.updateMany({
+        where: { id: request.sessionId, status: SessionStatus.ACTIVE, receivingHospitalId: null },
         data: { receivingHospitalId: hospitalId, status: SessionStatus.IN_TRANSIT },
       });
+      if (updated.count === 0) throw new AppError(409, "Session is no longer active");
     }
 
     await tx.auditLog.create({
@@ -144,7 +145,13 @@ export async function respond(
   });
 
   // rejected -> try the next nearest hospital
-  if (!input.accept) await sendToNextHospital(request.sessionId);
+  if (!input.accept) {
+    try {
+      await sendToNextHospital(request.sessionId);
+    } catch (err) {
+      console.error("Hospital routing failed", err);
+    }
+  }
 }
 
 // Run every ~15s: pending requests nobody answered move to the next hospital
