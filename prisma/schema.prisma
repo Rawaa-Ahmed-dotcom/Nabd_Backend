@@ -1,0 +1,514 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// =====================================================
+// 1. Users & RBAC
+// =====================================================
+
+enum Role {
+  GENERAL_USER
+  VOLUNTEER_DONOR
+  HOSPITAL_STAFF
+  SYSTEM_OPERATOR
+
+  @@map("user_role")
+}
+
+model User {
+  id           String    @id @default(uuid()) @map("user_id") @db.Uuid
+  fullName     String    @map("full_name")
+  email        String    @unique
+  passwordHash String    @map("password_hash")
+  phoneNumber  String?   @unique @map("phone_number")
+  isVerified   Boolean   @default(false) @map("is_verified")
+  mfaEnabled   Boolean   @default(false) @map("mfa_enabled")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime? @updatedAt @map("updated_at")
+
+  roles             UserRole[]
+  devices           UserDevice[]
+  medicalProfile    MedicalProfile?
+  // Emergency contacts of other people that point to this user's account
+  linkedContacts    EmergencyContact[]
+  emergencyTokens   EmergencyToken[]
+  patientSessions   EmergencySession[] @relation("SessionPatient")
+  initiatedSessions EmergencySession[] @relation("SessionInitiator")
+  auditLogs         AuditLog[]
+
+  // Hospitals & triage
+  staffProfile      HospitalStaffProfile?
+  verifiedHospitals Hospital[]               @relation("HospitalVerifier")
+  routingResponses  SessionHospitalRequest[] @relation("RoutingResponder")
+  triageNotes       FieldTriageNote[]        @relation("TriageNoteAuthor")
+  assessments       HospitalAssessment[]     @relation("AssessmentStaff")
+
+  @@map("users")
+}
+
+// Join table: a user can hold several roles
+model UserRole {
+  userId    String   @map("user_id") @db.Uuid
+  role      Role
+  grantedAt DateTime @default(now()) @map("granted_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, role])
+  @@map("user_roles")
+}
+
+// One user can have several devices (FCM tokens)
+model UserDevice {
+  id         String    @id @default(uuid()) @map("device_id") @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  fcmToken   String    @unique @map("fcm_token")
+  platform   String?
+  lastSeenAt DateTime? @map("last_seen_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("user_devices")
+}
+
+// =====================================================
+// 2. Digital Health Passport & Catalogs
+// =====================================================
+
+// Blood group + Rh merged. Prisma enum names can't contain "+" / "-",
+// so we use A_POS etc. and @map to the real database value.
+enum BloodGroup {
+  A_POS  @map("A+")
+  A_NEG  @map("A-")
+  B_POS  @map("B+")
+  B_NEG  @map("B-")
+  AB_POS @map("AB+")
+  AB_NEG @map("AB-")
+  O_POS  @map("O+")
+  O_NEG  @map("O-")
+
+  @@map("blood_group_enum")
+}
+
+// Single source of truth for blood group
+model MedicalProfile {
+  id         String     @id @default(uuid()) @map("profile_id") @db.Uuid
+  userId     String     @unique @map("user_id") @db.Uuid
+  bloodGroup BloodGroup @map("blood_group")
+  updatedAt  DateTime?  @updatedAt @map("updated_at")
+
+  user              User                      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  allergies         ProfileAllergy[]
+  chronicConditions ProfileChronicCondition[]
+  medications       ProfileMedication[]
+  emergencyContacts EmergencyContact[]
+
+  @@map("medical_profiles")
+}
+
+// ---------- Disclosure policies ----------
+
+enum DisclosureField {
+  BASIC_INFO
+  BLOOD_TYPE
+  ALLERGIES
+  CHRONIC_CONDITIONS
+  MEDICATIONS
+  EMERGENCY_CONTACTS
+
+  @@map("disclosure_field_enum")
+}
+
+// Which data categories each role may see after a scan.
+// Anonymous scanners get a fixed minimal set defined in the app.
+model RoleDisclosurePolicy {
+  role    Role
+  field   DisclosureField
+  canView Boolean         @default(false) @map("can_view")
+
+  @@id([role, field])
+  @@map("role_disclosure_policies")
+}
+
+// ---------- Catalogs ----------
+
+enum AllergyCategory {
+  MEDICATION
+  FOOD
+  ENVIRONMENTAL
+  OTHER
+
+  @@map("allergy_category")
+}
+
+model AllergyCatalog {
+  id          String          @id @default(uuid()) @map("allergy_catalog_id") @db.Uuid
+  name        String          @unique
+  category    AllergyCategory
+  description String?
+
+  profiles ProfileAllergy[]
+
+  @@map("allergies_catalog")
+}
+
+enum ConditionCategory {
+  CARDIAC
+  RESPIRATORY
+  DIABETES
+  NEUROLOGICAL
+  OTHER
+
+  @@map("condition_category")
+}
+
+model ChronicConditionCatalog {
+  id       String            @id @default(uuid()) @map("condition_catalog_id") @db.Uuid
+  icdCode  String?           @unique @map("icd_code")
+  name     String            @unique
+  category ConditionCategory
+
+  profiles ProfileChronicCondition[]
+
+  @@map("chronic_conditions_catalog")
+}
+
+model MedicationCatalog {
+  id               String  @id @default(uuid()) @map("medication_catalog_id") @db.Uuid
+  genericName      String  @map("generic_name")
+  brandName        String? @map("brand_name")
+  activeIngredient String? @map("active_ingredient")
+
+  profiles ProfileMedication[]
+
+  @@map("medications_catalog")
+}
+
+// ---------- Junction tables: MedicalProfile <-> Catalogs ----------
+
+model ProfileAllergy {
+  profileId        String @map("profile_id") @db.Uuid
+  allergyCatalogId String @map("allergy_catalog_id") @db.Uuid
+
+  profile MedicalProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  allergy AllergyCatalog @relation(fields: [allergyCatalogId], references: [id])
+
+  @@id([profileId, allergyCatalogId])
+  @@map("profile_allergies")
+}
+
+model ProfileChronicCondition {
+  profileId          String @map("profile_id") @db.Uuid
+  conditionCatalogId String @map("condition_catalog_id") @db.Uuid
+
+  profile   MedicalProfile          @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  condition ChronicConditionCatalog @relation(fields: [conditionCatalogId], references: [id])
+
+  @@id([profileId, conditionCatalogId])
+  @@map("profile_chronic_conditions")
+}
+
+model ProfileMedication {
+  profileId           String @map("profile_id") @db.Uuid
+  medicationCatalogId String @map("medication_catalog_id") @db.Uuid
+
+  profile    MedicalProfile    @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  medication MedicationCatalog @relation(fields: [medicationCatalogId], references: [id])
+
+  @@id([profileId, medicationCatalogId])
+  @@map("profile_medications")
+}
+
+// ---------- Emergency contacts ----------
+
+// If linkedUserId is NULL the contact is notified by SMS
+model EmergencyContact {
+  id           String  @id @default(uuid()) @map("contact_id") @db.Uuid
+  profileId    String  @map("profile_id") @db.Uuid
+  linkedUserId String? @map("linked_user_id") @db.Uuid
+  contactName  String  @map("contact_name")
+  relationship String
+  phoneNumber  String  @map("phone_number")
+
+  profile    MedicalProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  linkedUser User?          @relation(fields: [linkedUserId], references: [id], onDelete: SetNull)
+
+  @@index([profileId])
+  @@map("emergency_contacts")
+}
+
+// ---------- Emergency Token ----------
+
+model EmergencyToken {
+  id        String    @id @default(uuid()) @map("token_id") @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  isStatic  Boolean   @default(false) @map("is_static")
+  isRevoked Boolean   @default(false) @map("is_revoked")
+  expiresAt DateTime? @map("expires_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  user              User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  emergencySessions EmergencySession[]
+
+  @@index([userId])
+  @@map("emergency_tokens")
+}
+
+// =====================================================
+// 4. Emergency sessions
+// =====================================================
+
+enum TriggerSource {
+  QR_SCAN
+  SOS_BUTTON
+
+  @@map("trigger_source_enum")
+}
+
+enum TriageLevel {
+  CRITICAL_RED
+  URGENT_YELLOW
+  STABLE_GREEN
+
+  @@map("triage_level_enum")
+}
+
+enum SessionStatus {
+  ACTIVE
+  IN_TRANSIT
+  HANDED_OVER
+  CLOSED
+  FALSE_ALARM
+  EXPIRED
+
+  @@map("session_status_enum")
+}
+
+// CHECK constraints (added by hand in the migration SQL):
+//   initiated_by_id IS NOT NULL OR anonymous_device_id IS NOT NULL
+//   trigger_source = 'SOS_BUTTON' OR token_id IS NOT NULL
+model EmergencySession {
+  id                    String  @id @default(uuid()) @map("session_id") @db.Uuid
+  patientId             String? @map("patient_id") @db.Uuid
+  initiatedById         String? @map("initiated_by_id") @db.Uuid
+  anonymousScannerPhone String? @map("anonymous_scanner_phone")
+  anonymousDeviceId     String? @map("anonymous_device_id")
+  tokenId               String? @map("token_id") @db.Uuid
+
+  receivingHospitalId  String?       @map("receiving_hospital_id") @db.Uuid
+  triggerSource        TriggerSource @map("trigger_source")
+  latitude             Float
+  longitude            Float
+  triageLevel          TriageLevel?  @map("triage_level")
+  status               SessionStatus @default(ACTIVE)
+  estimatedArrivalTime DateTime?     @map("estimated_arrival_time")
+  expiresAt            DateTime      @map("expires_at")
+  createdAt            DateTime      @default(now()) @map("created_at")
+  closedAt             DateTime?     @map("closed_at")
+
+  patient     User?           @relation("SessionPatient", fields: [patientId], references: [id])
+  initiatedBy User?           @relation("SessionInitiator", fields: [initiatedById], references: [id])
+  token       EmergencyToken? @relation(fields: [tokenId], references: [id])
+  auditLogs   AuditLog[]
+
+  receivingHospital Hospital?                @relation(fields: [receivingHospitalId], references: [id])
+  hospitalRequests  SessionHospitalRequest[]
+  triageNotes       FieldTriageNote[]
+  assessment        HospitalAssessment?
+
+  @@index([patientId])
+  @@index([status, expiresAt])
+  @@map("emergency_sessions")
+}
+
+// =====================================================
+// 5. Audit log (append-only: never update or delete rows)
+// =====================================================
+
+enum AuditAction {
+  QR_SCAN
+  VIEW_PROFILE
+  UPDATE_PROFILE
+  SOS_TRIGGER
+  SESSION_CREATE
+  SESSION_STATUS_CHANGE
+  TRIAGE_NOTE_ADD
+  HOSPITAL_ROUTING_RESPONSE
+  BLOOD_REQUEST_CREATE
+  DONOR_DISPATCH
+  DONATION_CONFIRM
+  HOSPITAL_VERIFY
+  TOKEN_REVOKE
+
+  @@map("audit_action_enum")
+}
+
+model AuditLog {
+  id                  String      @id @default(uuid()) @map("log_id") @db.Uuid
+  actorId             String?     @map("actor_id") @db.Uuid
+  actorRole           Role?       @map("actor_role")
+  actionType          AuditAction @map("action_type")
+  targetEntity        String      @map("target_entity")
+  targetRecordId      String      @map("target_record_id") @db.Uuid
+  sessionId           String?     @map("session_id") @db.Uuid
+  disclosedAttributes Json?       @map("disclosed_attributes")
+  ipAddress           String?     @map("ip_address")
+  deviceId            String?     @map("device_id")
+  createdAt           DateTime    @default(now()) @map("created_at")
+
+  actor   User?             @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  session EmergencySession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+
+  @@index([actorId])
+  @@index([sessionId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// =====================================================
+// 6. Hospitals
+// =====================================================
+
+enum CredentialStatus {
+  PENDING
+  VERIFIED
+  SUSPENDED
+
+  @@map("credential_status_enum")
+}
+
+enum ErCapacity {
+  AVAILABLE
+  LIMITED
+  FULL
+
+  @@map("er_capacity_enum")
+}
+
+enum HospitalDepartment {
+  EMERGENCY_ER
+  BLOOD_BANK
+  ADMINISTRATION
+
+  @@map("hospital_dept_enum")
+}
+
+model Hospital {
+  id                   String           @id @default(uuid()) @map("hospital_id") @db.Uuid
+  name                 String
+  licenseNumber        String           @unique @map("license_number")
+  credentialStatus     CredentialStatus @default(PENDING) @map("credential_status")
+  verifiedByOperatorId String?          @map("verified_by_operator_id") @db.Uuid
+  address              String           @db.Text
+  latitude             Float
+  longitude            Float
+  contactPhone         String           @map("contact_phone")
+  erBedCapacityStatus  ErCapacity       @default(AVAILABLE) @map("er_bed_capacity_status")
+  createdAt            DateTime         @default(now()) @map("created_at")
+
+  verifiedByOperator User?                    @relation("HospitalVerifier", fields: [verifiedByOperatorId], references: [id], onDelete: SetNull)
+  staff              HospitalStaffProfile[]
+  receivedSessions   EmergencySession[]
+  sessionRequests    SessionHospitalRequest[]
+
+  @@map("hospitals")
+}
+
+model HospitalStaffProfile {
+  id               String             @id @default(uuid()) @map("staff_profile_id") @db.Uuid
+  userId           String             @unique @map("user_id") @db.Uuid
+  hospitalId       String             @map("hospital_id") @db.Uuid
+  department       HospitalDepartment
+  medicalLicenseId String             @map("medical_license_id")
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  hospital Hospital @relation(fields: [hospitalId], references: [id])
+
+  @@index([hospitalId])
+  @@map("hospital_staff_profiles")
+}
+
+// =====================================================
+// 7. Hospital routing, triage notes, assessment
+// =====================================================
+
+// Hospital routing: send to nearest, record accept/reject, move to next one
+enum HospitalRequestStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  TIMED_OUT
+
+  @@map("hospital_request_status_enum")
+}
+
+model SessionHospitalRequest {
+  id                 String                @id @default(uuid()) @map("routing_id") @db.Uuid
+  sessionId          String                @map("session_id") @db.Uuid
+  hospitalId         String                @map("hospital_id") @db.Uuid
+  attemptOrder       Int                   @map("attempt_order")
+  distanceKm         Float?                @map("distance_km")
+  status             HospitalRequestStatus @default(PENDING)
+  respondedByStaffId String?               @map("responded_by_staff_id") @db.Uuid
+  rejectionReason    String?               @map("rejection_reason") @db.Text
+  sentAt             DateTime              @default(now()) @map("sent_at")
+  respondedAt        DateTime?             @map("responded_at")
+
+  session          EmergencySession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  hospital         Hospital         @relation(fields: [hospitalId], references: [id])
+  respondedByStaff User?            @relation("RoutingResponder", fields: [respondedByStaffId], references: [id], onDelete: SetNull)
+
+  @@unique([sessionId, hospitalId])
+  @@index([hospitalId, status])
+  @@map("session_hospital_requests")
+}
+
+enum TranscriptionStatus {
+  NOT_REQUIRED
+  PENDING
+  COMPLETED
+  FAILED
+
+  @@map("transcription_status_enum")
+}
+
+model FieldTriageNote {
+  id                  String              @id @default(uuid()) @map("note_id") @db.Uuid
+  sessionId           String              @map("session_id") @db.Uuid
+  authorId            String              @map("author_id") @db.Uuid
+  rawAudioUrl         String?             @map("raw_audio_url")
+  transcribedText     String?             @map("transcribed_text") @db.Text
+  transcriptionStatus TranscriptionStatus @default(NOT_REQUIRED) @map("transcription_status")
+  structuredVitals    Json?               @map("structured_vitals")
+  isVoiceDictated     Boolean             @default(false) @map("is_voice_dictated")
+  createdAt           DateTime            @default(now()) @map("created_at")
+
+  session EmergencySession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  author  User             @relation("TriageNoteAuthor", fields: [authorId], references: [id])
+
+  @@index([sessionId])
+  @@map("field_triage_notes")
+}
+
+// The hospital is the session's receivingHospital
+model HospitalAssessment {
+  id               String   @id @default(uuid()) @map("assessment_id") @db.Uuid
+  sessionId        String   @unique @map("session_id") @db.Uuid
+  attendingStaffId String   @map("attending_staff_id") @db.Uuid
+  clinicalNotes    String?  @map("clinical_notes") @db.Text
+  requiresBlood    Boolean  @default(false) @map("requires_blood")
+  assignedBedWard  String?  @map("assigned_bed_ward")
+  assessedAt       DateTime @default(now()) @map("assessed_at")
+
+  session        EmergencySession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  attendingStaff User             @relation("AssessmentStaff", fields: [attendingStaffId], references: [id])
+
+  @@map("hospital_assessments")
+}
