@@ -8,7 +8,7 @@ export const app = express();
 app.use(express.json({ limit: "100kb" }));
 app.use(cors());
 
-app.get("/health", (_req, res) => {
+app.get("/api/v1/health", (_req, res) => {
   res.json({ status: "ok" });
 });
 
