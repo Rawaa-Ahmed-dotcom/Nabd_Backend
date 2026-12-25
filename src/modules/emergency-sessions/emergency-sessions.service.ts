@@ -1,7 +1,9 @@
 import {
   AuditAction,
   DisclosureField,
+  HospitalRequestStatus,
   Role,
+  SessionStatus,
   TriggerSource,
 } from "../../generated/prisma/client.js";
 import { prisma } from "../../config/prisma.js";
@@ -9,13 +11,12 @@ import { env } from "../../config/env.js";
 import { AppError } from "../../common/errors/AppError.js";
 import { sha256 } from "../../common/utils/crypto.js";
 import { getAllowedFields } from "./disclosure.service.js";
-import type { ScanInput } from "./emergency-sessions.schemas.js";
-import { SessionStatus } from "../../generated/prisma/client.js";
-import type { SosInput } from "./emergency-sessions.schemas.js";
-import { sendToNextHospital } from "../hospital-routing/hospital-routing.service.js"; 
-
+import type { ScanInput, SosInput } from "./emergency-sessions.schemas.js";
+import { sendToNextHospital } from "../hospital-routing/hospital-routing.service.js";
 
 type Viewer = { id: string; roles: Role[] };
+
+const OPEN_STATUSES: SessionStatus[] = [SessionStatus.ACTIVE, SessionStatus.IN_TRANSIT];
 
 const ROLE_PRIORITY: Role[] = [
   Role.SYSTEM_OPERATOR,
@@ -26,6 +27,24 @@ const ROLE_PRIORITY: Role[] = [
 
 const pickActorRole = (roles: Role[]): Role | null =>
   ROLE_PRIORITY.find((r) => roles.includes(r)) ?? null;
+
+// Returns true if a hospital has been asked (now or before)
+async function routeSafely(sessionId: string): Promise<boolean> {
+  try {
+    if (await sendToNextHospital(sessionId)) return true;
+    const count = await prisma.sessionHospitalRequest.count({
+      where: {
+        sessionId,
+        status: { in: [HospitalRequestStatus.PENDING, HospitalRequestStatus.ACCEPTED] },
+      },
+    });
+    return count > 0;
+  } catch (err) {
+    // routing failure must never block the emergency itself
+    console.error("Hospital routing failed", err);
+    return false;
+  }
+}
 
 export async function scan(input: ScanInput, viewer: Viewer | undefined, ip: string | undefined) {
   if (!viewer && !input.deviceId) {
@@ -86,28 +105,39 @@ export async function scan(input: ScanInput, viewer: Viewer | undefined, ip: str
     patient.emergencyContacts = profile.emergencyContacts;
   }
 
-  // 5) Create the session + audit log atomically
+  // 5) Reuse the open session or create one, and audit the scan atomically
   const expiresAt = new Date(Date.now() + env.SESSION_TTL_MINUTES * 60_000);
   const disclosedFields = [...allowed];
 
   const session = await prisma.$transaction(async (tx) => {
-    const created = await tx.emergencySession.create({
-      data: {
+    const existing = await tx.emergencySession.findFirst({
+      where: {
         patientId: token.userId,
-        tokenId: token.id,
-        triggerSource: TriggerSource.QR_SCAN,
-        latitude: input.latitude,
-        longitude: input.longitude,
-        expiresAt,
-        ...(viewer
-          ? { initiatedById: viewer.id }
-          : {
-              anonymousDeviceId: input.deviceId as string,
-              ...(input.scannerPhone ? { anonymousScannerPhone: input.scannerPhone } : {}),
-            }),
+        status: { in: OPEN_STATUSES },
+        expiresAt: { gt: new Date() },
       },
       select: { id: true, expiresAt: true },
     });
+
+    const current =
+      existing ??
+      (await tx.emergencySession.create({
+        data: {
+          patientId: token.userId,
+          tokenId: token.id,
+          triggerSource: TriggerSource.QR_SCAN,
+          latitude: input.latitude,
+          longitude: input.longitude,
+          expiresAt,
+          ...(viewer
+            ? { initiatedById: viewer.id }
+            : {
+                anonymousDeviceId: input.deviceId as string,
+                ...(input.scannerPhone ? { anonymousScannerPhone: input.scannerPhone } : {}),
+              }),
+        },
+        select: { id: true, expiresAt: true },
+      }));
 
     // Audit stores field NAMES only, never the medical data itself
     await tx.auditLog.create({
@@ -117,17 +147,19 @@ export async function scan(input: ScanInput, viewer: Viewer | undefined, ip: str
         actionType: AuditAction.QR_SCAN,
         targetEntity: "medical_profile",
         targetRecordId: profile.id,
-        sessionId: created.id,
+        sessionId: current.id,
         disclosedAttributes: disclosedFields,
         ipAddress: ip ?? null,
         deviceId: input.deviceId ?? null,
       },
     });
 
-    return created;
+    return current;
   });
 
-  return { session, disclosedFields, patient };
+  const hospitalRequested = await routeSafely(session.id);
+
+  return { session, disclosedFields, patient, hospitalRequested };
 }
 
 //////////////////////////////////////
@@ -138,13 +170,15 @@ export async function triggerSos(input: SosInput, userId: string, ip: string | u
   const existing = await prisma.emergencySession.findFirst({
     where: {
       patientId: userId,
-      triggerSource: TriggerSource.SOS_BUTTON,
-      status: SessionStatus.ACTIVE,
+      status: { in: OPEN_STATUSES },
       expiresAt: { gt: new Date() },
     },
     select: { id: true, expiresAt: true },
   });
-  if (existing) return { session: existing, alreadyActive: true, hospitalRequested: false };
+  if (existing) {
+    const hospitalRequested = await routeSafely(existing.id);
+    return { session: existing, alreadyActive: true, hospitalRequested };
+  }
 
   const expiresAt = new Date(Date.now() + env.SESSION_TTL_MINUTES * 60_000);
 
@@ -176,12 +210,6 @@ export async function triggerSos(input: SosInput, userId: string, ip: string | u
     return created;
   });
 
-  let hospitalRequested = false;
-  try {
-    hospitalRequested = (await sendToNextHospital(session.id)) !== null;
-  } catch (err) {
-    // routing failure must never block the SOS itself
-    console.error("Hospital routing failed", err);
-  }
+  const hospitalRequested = await routeSafely(session.id);
   return { session, alreadyActive: false, hospitalRequested };
 }
