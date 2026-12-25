@@ -155,7 +155,7 @@ export async function respond(
 }
 
 // Run every ~15s: pending requests nobody answered move to the next hospital
-export async function expireStaleRequests(timeoutSeconds = 60) {
+export async function expireStaleRequests(timeoutSeconds = 6a0) {
   const cutoff = new Date(Date.now() - timeoutSeconds * 1000);
   const stale = await prisma.sessionHospitalRequest.findMany({
     where: { status: HospitalRequestStatus.PENDING, sentAt: { lt: cutoff } },
