@@ -9,7 +9,12 @@ import {
 import { prisma } from "../../config/prisma.js";
 import { AppError } from "../../common/errors/AppError.js";
 
-function distanceKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+function distanceKm(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number,
+): number {
   const R = 6371;
   const rad = (d: number) => (d * Math.PI) / 180;
   const dLat = rad(lat2 - lat1);
@@ -33,11 +38,19 @@ export async function sendToNextHospital(sessionId: string) {
       hospitalRequests: { select: { hospitalId: true, status: true } },
     },
   });
-  if (!session || session.receivingHospitalId || session.status !== SessionStatus.ACTIVE) {
+  if (
+    !session ||
+    session.receivingHospitalId ||
+    session.status !== SessionStatus.ACTIVE
+  ) {
     return null;
   }
   // one hospital at a time
-  if (session.hospitalRequests.some((r) => r.status === HospitalRequestStatus.PENDING)) {
+  if (
+    session.hospitalRequests.some(
+      (r) => r.status === HospitalRequestStatus.PENDING,
+    )
+  ) {
     return null;
   }
 
@@ -55,7 +68,12 @@ export async function sendToNextHospital(sessionId: string) {
   const nearest = hospitals
     .map((h) => ({
       id: h.id,
-      km: distanceKm(session.latitude, session.longitude, h.latitude, h.longitude),
+      km: distanceKm(
+        session.latitude,
+        session.longitude,
+        h.latitude,
+        h.longitude,
+      ),
     }))
     .sort((a, b) => a.km - b.km)[0]!;
 
@@ -80,6 +98,7 @@ async function staffHospitalId(userId: string): Promise<string> {
 }
 
 export async function listPending(userId: string) {
+  await expireStaleRequests();
   const hospitalId = await staffHospitalId(userId);
   return prisma.sessionHospitalRequest.findMany({
     where: { hospitalId, status: HospitalRequestStatus.PENDING },
@@ -89,7 +108,13 @@ export async function listPending(userId: string) {
       distanceKm: true,
       sentAt: true,
       session: {
-        select: { id: true, latitude: true, longitude: true, triggerSource: true, createdAt: true },
+        select: {
+          id: true,
+          latitude: true,
+          longitude: true,
+          triggerSource: true,
+          createdAt: true,
+        },
       },
     },
   });
@@ -106,7 +131,8 @@ export async function respond(
     where: { id: requestId },
     select: { id: true, sessionId: true, hospitalId: true, status: true },
   });
-  if (!request || request.hospitalId !== hospitalId) throw new AppError(404, "Request not found");
+  if (!request || request.hospitalId !== hospitalId)
+    throw new AppError(404, "Request not found");
   if (request.status !== HospitalRequestStatus.PENDING) {
     throw new AppError(409, "Request already answered");
   }
@@ -116,7 +142,9 @@ export async function respond(
     const { count } = await tx.sessionHospitalRequest.updateMany({
       where: { id: requestId, status: HospitalRequestStatus.PENDING },
       data: {
-        status: input.accept ? HospitalRequestStatus.ACCEPTED : HospitalRequestStatus.REJECTED,
+        status: input.accept
+          ? HospitalRequestStatus.ACCEPTED
+          : HospitalRequestStatus.REJECTED,
         respondedByStaffId: userId,
         respondedAt: new Date(),
         rejectionReason: input.accept ? null : (input.reason ?? null),
@@ -126,10 +154,18 @@ export async function respond(
 
     if (input.accept) {
       const updated = await tx.emergencySession.updateMany({
-        where: { id: request.sessionId, status: SessionStatus.ACTIVE, receivingHospitalId: null },
-        data: { receivingHospitalId: hospitalId, status: SessionStatus.IN_TRANSIT },
+        where: {
+          id: request.sessionId,
+          status: SessionStatus.ACTIVE,
+          receivingHospitalId: null,
+        },
+        data: {
+          receivingHospitalId: hospitalId,
+          status: SessionStatus.IN_TRANSIT,
+        },
       });
-      if (updated.count === 0) throw new AppError(409, "Session is no longer active");
+      if (updated.count === 0)
+        throw new AppError(409, "Session is no longer active");
     }
 
     await tx.auditLog.create({
@@ -155,7 +191,7 @@ export async function respond(
 }
 
 // Run every ~15s: pending requests nobody answered move to the next hospital
-export async function expireStaleRequests(timeoutSeconds = 6a0) {
+export async function expireStaleRequests(timeoutSeconds = 60) {
   const cutoff = new Date(Date.now() - timeoutSeconds * 1000);
   const stale = await prisma.sessionHospitalRequest.findMany({
     where: { status: HospitalRequestStatus.PENDING, sentAt: { lt: cutoff } },
@@ -164,7 +200,10 @@ export async function expireStaleRequests(timeoutSeconds = 6a0) {
   for (const r of stale) {
     const { count } = await prisma.sessionHospitalRequest.updateMany({
       where: { id: r.id, status: HospitalRequestStatus.PENDING },
-      data: { status: HospitalRequestStatus.TIMED_OUT, respondedAt: new Date() },
+      data: {
+        status: HospitalRequestStatus.TIMED_OUT,
+        respondedAt: new Date(),
+      },
     });
     if (count > 0) await sendToNextHospital(r.sessionId);
   }
