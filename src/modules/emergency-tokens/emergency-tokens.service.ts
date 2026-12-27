@@ -11,11 +11,23 @@ export async function createToken(userId: string, isStatic: boolean) {
   // The database keeps just its SHA-256 hash, so the raw token cannot be
   // recovered later: it is returned once, here.
   const token = generateOpaqueToken();
-  const expiresAt = isStatic ? null : new Date(Date.now() + env.QR_TTL_MINUTES * 60_000);
+  const expiresAt = isStatic
+    ? null
+    : new Date(Date.now() + env.QR_TTL_MINUTES * 60_000);
 
   const record = await prisma.$transaction(async (tx) => {
+    // Count only tokens that are still usable (not revoked AND not expired)
+    const stillValid = await tx.emergencyToken.count({
+      where: {
+        userId,
+        isStatic,
+        isRevoked: false,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+      },
+    });
+
     // Only one active token of each kind per user
-    const revoked = await tx.emergencyToken.updateMany({
+    await tx.emergencyToken.updateMany({
       where: { userId, isStatic, isRevoked: false },
       data: { isRevoked: true },
     });
@@ -25,8 +37,8 @@ export async function createToken(userId: string, isStatic: boolean) {
       select: { id: true, isStatic: true, expiresAt: true, createdAt: true },
     });
 
-    // An older token was replaced: that is a "QR regenerated" event
-    if (revoked.count > 0) {
+    // A still-valid token was replaced: that is a "QR regenerated" event
+    if (stillValid > 0) {
       await writeAudit(tx, {
         actorId: userId,
         actorRole: Role.GENERAL_USER,
@@ -52,7 +64,13 @@ export function listTokens(userId: string) {
   return prisma.emergencyToken.findMany({
     where: { userId },
     orderBy: { createdAt: "desc" },
-    select: { id: true, isStatic: true, isRevoked: true, expiresAt: true, createdAt: true },
+    select: {
+      id: true,
+      isStatic: true,
+      isRevoked: true,
+      expiresAt: true,
+      createdAt: true,
+    },
   });
 }
 
