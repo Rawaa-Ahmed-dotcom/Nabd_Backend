@@ -45,6 +45,7 @@ export async function createToken(userId: string, isStatic: boolean) {
         actionType: AuditAction.TOKEN_REVOKE,
         targetEntity: "emergency_token",
         targetRecordId: created.id,
+        disclosedAttributes: ["regenerated"],
       });
     }
 
@@ -88,5 +89,6 @@ export async function revokeToken(userId: string, tokenId: string) {
     actionType: AuditAction.TOKEN_REVOKE,
     targetEntity: "emergency_token",
     targetRecordId: tokenId,
+    disclosedAttributes: ["revoked"],
   });
 }

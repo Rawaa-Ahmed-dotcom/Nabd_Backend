@@ -26,8 +26,19 @@ const TITLES: Partial<Record<AuditAction, string>> = {
   TRIAGE_NOTE_ADD: "Triage note added",
   HOSPITAL_ROUTING_RESPONSE: "Hospital responded",
   UPDATE_PROFILE: "Profile updated",
-  TOKEN_REVOKE: "You regenerated your QR",
 };
+
+// TOKEN_REVOKE has two meanings, told apart by disclosedAttributes:
+//   ["revoked"]     -> the user revoked the QR manually
+//   ["regenerated"] -> a new QR replaced a still-valid one (also the default for old rows)
+function titleFor(action: AuditAction, attrs: unknown): string {
+  if (action === AuditAction.TOKEN_REVOKE) {
+    return Array.isArray(attrs) && attrs.includes("revoked")
+      ? "You revoked your QR"
+      : "You regenerated your QR";
+  }
+  return TITLES[action] ?? action;
+}
 
 // The logged-in user's own activity timeline
 export async function listMyLogs(userId: string, filter: string, page: number) {
@@ -56,6 +67,7 @@ export async function listMyLogs(userId: string, filter: string, page: number) {
       actionType: true,
       actorId: true,
       actorRole: true,
+      disclosedAttributes: true,
       createdAt: true,
       actor: {
         select: {
@@ -72,7 +84,7 @@ export async function listMyLogs(userId: string, filter: string, page: number) {
   const items = logs.slice(0, PAGE_SIZE).map((l) => ({
     id: l.id,
     action: l.actionType,
-    title: TITLES[l.actionType] ?? l.actionType,
+    title: titleFor(l.actionType, l.disclosedAttributes),
     isMe: l.actorId === userId,
     actorName: l.actor?.fullName ?? "Anonymous",
     actorRole: l.actorRole,
