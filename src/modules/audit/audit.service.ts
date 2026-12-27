@@ -25,18 +25,49 @@ const TITLES: Partial<Record<AuditAction, string>> = {
   SESSION_STATUS_CHANGE: "Session status changed",
   TRIAGE_NOTE_ADD: "Triage note added",
   HOSPITAL_ROUTING_RESPONSE: "Hospital responded",
-  UPDATE_PROFILE: "Profile updated",
 };
 
-// TOKEN_REVOKE has two meanings, told apart by disclosedAttributes:
-//   ["revoked"]     -> the user revoked the QR manually
-//   ["regenerated"] -> a new QR replaced a still-valid one (also the default for old rows)
+// Field names stored in disclosedAttributes -> label shown to the user.
+// Both the PATCH names (allergyIds...) and the single-item names (allergies...) are covered.
+const FIELD_LABELS: Record<string, string> = {
+  fullName: "Name",
+  phoneNumber: "Phone number",
+  bloodGroup: "Blood group",
+  allergies: "Allergies",
+  allergyIds: "Allergies",
+  chronicConditions: "Chronic conditions",
+  chronicConditionIds: "Chronic conditions",
+  medications: "Medications",
+  medicationIds: "Medications",
+  emergencyContacts: "Emergency contacts",
+};
+
+// Which profile sections were touched (unique labels, in order)
+function changedLabels(attrs: unknown): string[] {
+  if (!Array.isArray(attrs)) return [];
+  const labels = attrs
+    .map((a) => (typeof a === "string" ? FIELD_LABELS[a] : undefined))
+    .filter((l): l is string => l !== undefined);
+  return [...new Set(labels)];
+}
+
 function titleFor(action: AuditAction, attrs: unknown): string {
+  // TOKEN_REVOKE has two meanings, told apart by disclosedAttributes:
+  //   ["revoked"]     -> the user revoked the QR manually
+  //   ["regenerated"] -> a new QR replaced a still-valid one (also the default for old rows)
   if (action === AuditAction.TOKEN_REVOKE) {
     return Array.isArray(attrs) && attrs.includes("revoked")
       ? "You revoked your QR"
       : "You regenerated your QR";
   }
+
+  if (action === AuditAction.UPDATE_PROFILE) {
+    const labels = changedLabels(attrs);
+    if (labels.length === 1) return `${labels[0]} updated`;
+    if (labels.length === 2) return `${labels[0]} and ${labels[1]!.toLowerCase()} updated`;
+    return "Profile updated"; // 3+ sections, or old rows without details
+  }
+
   return TITLES[action] ?? action;
 }
 
@@ -85,6 +116,8 @@ export async function listMyLogs(userId: string, filter: string, page: number) {
     id: l.id,
     action: l.actionType,
     title: titleFor(l.actionType, l.disclosedAttributes),
+    // Sections changed, for UI chips/details. Empty for non-profile events.
+    fields: l.actionType === AuditAction.UPDATE_PROFILE ? changedLabels(l.disclosedAttributes) : [],
     isMe: l.actorId === userId,
     actorName: l.actor?.fullName ?? "Anonymous",
     actorRole: l.actorRole,
