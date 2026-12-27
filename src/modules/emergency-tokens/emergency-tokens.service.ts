@@ -1,24 +1,42 @@
 import QRCode from "qrcode";
+import { AuditAction, Role } from "../../generated/prisma/client.js";
 import { prisma } from "../../config/prisma.js";
 import { env } from "../../config/env.js";
 import { AppError } from "../../common/errors/AppError.js";
 import { generateOpaqueToken, sha256 } from "../../common/utils/crypto.js";
+import { writeAudit } from "../audit/audit.writer.js";
 
 export async function createToken(userId: string, isStatic: boolean) {
-  // The QR holds only this random value (NFR-03); the DB keeps just its hash
+  // The QR contains ONLY this random opaque value, never medical data (NFR-03).
+  // The database keeps just its SHA-256 hash, so the raw token cannot be
+  // recovered later: it is returned once, here.
   const token = generateOpaqueToken();
   const expiresAt = isStatic ? null : new Date(Date.now() + env.QR_TTL_MINUTES * 60_000);
 
   const record = await prisma.$transaction(async (tx) => {
     // Only one active token of each kind per user
-    await tx.emergencyToken.updateMany({
+    const revoked = await tx.emergencyToken.updateMany({
       where: { userId, isStatic, isRevoked: false },
       data: { isRevoked: true },
     });
-    return tx.emergencyToken.create({
+
+    const created = await tx.emergencyToken.create({
       data: { userId, tokenHash: sha256(token), isStatic, expiresAt },
       select: { id: true, isStatic: true, expiresAt: true, createdAt: true },
     });
+
+    // An older token was replaced: that is a "QR regenerated" event
+    if (revoked.count > 0) {
+      await writeAudit(tx, {
+        actorId: userId,
+        actorRole: Role.GENERAL_USER,
+        actionType: AuditAction.TOKEN_REVOKE,
+        targetEntity: "emergency_token",
+        targetRecordId: created.id,
+      });
+    }
+
+    return created;
   });
 
   const qrCode = await QRCode.toDataURL(token, {
@@ -45,4 +63,12 @@ export async function revokeToken(userId: string, tokenId: string) {
     data: { isRevoked: true },
   });
   if (count === 0) throw new AppError(404, "Active token not found");
+
+  await writeAudit(prisma, {
+    actorId: userId,
+    actorRole: Role.GENERAL_USER,
+    actionType: AuditAction.TOKEN_REVOKE,
+    targetEntity: "emergency_token",
+    targetRecordId: tokenId,
+  });
 }

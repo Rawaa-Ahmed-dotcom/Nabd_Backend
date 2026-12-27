@@ -1,5 +1,8 @@
-import { AuditAction } from "../../generated/prisma/client.js";
+import { AuditAction, type Prisma } from "../../generated/prisma/client.js";
 import { prisma } from "../../config/prisma.js";
+import type { ListAuditQuery } from "./audit.schemas.js";
+
+const PAGE_SIZE = 20;
 
 const FILTERS = {
   emergency: [
@@ -18,6 +21,7 @@ const TITLES: Partial<Record<AuditAction, string>> = {
   QR_SCAN: "Emergency card opened",
   VIEW_PROFILE: "Profile viewed",
   SOS_TRIGGER: "SOS triggered",
+  SESSION_CREATE: "Emergency session started",
   SESSION_STATUS_CHANGE: "Session status changed",
   TRIAGE_NOTE_ADD: "Triage note added",
   HOSPITAL_ROUTING_RESPONSE: "Hospital responded",
@@ -25,6 +29,7 @@ const TITLES: Partial<Record<AuditAction, string>> = {
   TOKEN_REVOKE: "You regenerated your QR",
 };
 
+// The logged-in user's own activity timeline
 export async function listMyLogs(userId: string, filter: string, page: number) {
   const profile = await prisma.medicalProfile.findUnique({
     where: { userId },
@@ -44,8 +49,8 @@ export async function listMyLogs(userId: string, filter: string, page: number) {
       ...(actions ? { actionType: { in: actions } } : {}),
     },
     orderBy: { createdAt: "desc" },
-    skip: (page - 1) * 20,
-    take: 20,
+    skip: (page - 1) * PAGE_SIZE,
+    take: PAGE_SIZE + 1, // one extra row tells us if there is a next page
     select: {
       id: true,
       actionType: true,
@@ -62,7 +67,9 @@ export async function listMyLogs(userId: string, filter: string, page: number) {
     },
   });
 
-  return logs.map((l) => ({
+  const hasMore = logs.length > PAGE_SIZE;
+
+  const items = logs.slice(0, PAGE_SIZE).map((l) => ({
     id: l.id,
     action: l.actionType,
     title: TITLES[l.actionType] ?? l.actionType,
@@ -75,4 +82,49 @@ export async function listMyLogs(userId: string, filter: string, page: number) {
       : null,
     createdAt: l.createdAt,
   }));
+
+  return { items, page, hasMore };
+}
+
+// SYSTEM_OPERATOR: full log with filters
+export async function listAuditLogs(q: ListAuditQuery) {
+  const where: Prisma.AuditLogWhereInput = {
+    ...(q.actorId ? { actorId: q.actorId } : {}),
+    ...(q.sessionId ? { sessionId: q.sessionId } : {}),
+    ...(q.actionType ? { actionType: q.actionType } : {}),
+    ...(q.from || q.to
+      ? {
+          createdAt: {
+            ...(q.from ? { gte: q.from } : {}),
+            ...(q.to ? { lte: q.to } : {}),
+          },
+        }
+      : {}),
+  };
+
+  const [items, total] = await Promise.all([
+    prisma.auditLog.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      skip: (q.page - 1) * q.limit,
+      take: q.limit,
+      select: {
+        id: true,
+        actorId: true,
+        actorRole: true,
+        actionType: true,
+        targetEntity: true,
+        targetRecordId: true,
+        sessionId: true,
+        disclosedAttributes: true,
+        ipAddress: true,
+        deviceId: true,
+        createdAt: true,
+        actor: { select: { fullName: true, email: true } },
+      },
+    }),
+    prisma.auditLog.count({ where }),
+  ]);
+
+  return { items, total, page: q.page, limit: q.limit };
 }

@@ -1,6 +1,7 @@
 import { prisma } from "../../config/prisma.js";
 import { AppError } from "../../common/errors/AppError.js";
-import type { BloodGroup } from "../../generated/prisma/client.js";
+import { AuditAction, Role, type BloodGroup } from "../../generated/prisma/client.js";
+import { writeAudit } from "../audit/audit.writer.js";
 import { assertCatalogIdsExist } from "../catalogs/catalogs.service.js";
 import type { UpdateProfileInput } from "./medical-profile.schemas.js";
 
@@ -67,6 +68,11 @@ export async function updateMyProfile(userId: string, input: UpdateProfileInput)
   const profileData: { bloodGroup?: BloodGroup; updatedAt: Date } = { updatedAt: new Date() };
   if (input.bloodGroup !== undefined) profileData.bloodGroup = input.bloodGroup;
 
+  // Names of the fields the user actually changed (never the values)
+  const changedFields = Object.entries(input)
+    .filter(([, value]) => value !== undefined)
+    .map(([key]) => key);
+
   try {
     await prisma.$transaction(async (tx) => {
       if (Object.keys(userData).length > 0) {
@@ -92,6 +98,15 @@ export async function updateMyProfile(userId: string, input: UpdateProfileInput)
           data: input.medicationIds.map((id) => ({ profileId, medicationCatalogId: id })),
         });
       }
+
+      await writeAudit(tx, {
+        actorId: userId,
+        actorRole: Role.GENERAL_USER,
+        actionType: AuditAction.UPDATE_PROFILE,
+        targetEntity: "medical_profile",
+        targetRecordId: profileId,
+        disclosedAttributes: changedFields,
+      });
     });
   } catch (e) {
     if ((e as { code?: string })?.code === "P2002") {

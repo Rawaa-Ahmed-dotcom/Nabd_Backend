@@ -368,6 +368,7 @@ model AuditLog {
 
   @@index([actorId])
   @@index([sessionId])
+  @@index([targetRecordId])
   @@index([createdAt])
   @@map("audit_logs")
 }
