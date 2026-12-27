@@ -1,5 +1,6 @@
 import { prisma } from "../../config/prisma.js";
 import { AppError } from "../../common/errors/AppError.js";
+import { logProfileChange } from "../audit/audit.writer.js";
 import {
   MAX_EMERGENCY_CONTACTS,
   type AddContactsInput,
@@ -47,14 +48,17 @@ export async function addContacts(userId: string, input: AddContactsInput) {
       .map((u) => [u.phoneNumber as string, u.id]),
   );
 
-  await prisma.emergencyContact.createMany({
-    data: input.contacts.map((c) => ({
-      profileId,
-      contactName: c.contactName,
-      relationship: c.relationship,
-      phoneNumber: c.phoneNumber,
-      linkedUserId: userByPhone.get(c.phoneNumber) ?? null,
-    })),
+  await prisma.$transaction(async (tx) => {
+    await tx.emergencyContact.createMany({
+      data: input.contacts.map((c) => ({
+        profileId,
+        contactName: c.contactName,
+        relationship: c.relationship,
+        phoneNumber: c.phoneNumber,
+        linkedUserId: userByPhone.get(c.phoneNumber) ?? null,
+      })),
+    });
+    await logProfileChange(tx, userId, profileId, "emergencyContacts");
   });
 
   return prisma.emergencyContact.findMany({ where: { profileId }, select: contactSelect });
@@ -62,10 +66,14 @@ export async function addContacts(userId: string, input: AddContactsInput) {
 
 export async function deleteContact(userId: string, contactId: string) {
   const profileId = await getProfileId(userId);
-  const { count } = await prisma.emergencyContact.deleteMany({
-    where: { id: contactId, profileId },
+
+  await prisma.$transaction(async (tx) => {
+    const { count } = await tx.emergencyContact.deleteMany({
+      where: { id: contactId, profileId },
+    });
+    if (count === 0) throw new AppError(404, "Emergency contact not found");
+    await logProfileChange(tx, userId, profileId, "emergencyContacts");
   });
-  if (count === 0) throw new AppError(404, "Emergency contact not found");
 }
 
 export async function updateContact(
@@ -101,9 +109,13 @@ export async function updateContact(
     data.linkedUserId = registered?.id ?? null;
   }
 
-  return prisma.emergencyContact.update({
-    where: { id: contactId },
-    data,
-    select: contactSelect,
+  return prisma.$transaction(async (tx) => {
+    const updated = await tx.emergencyContact.update({
+      where: { id: contactId },
+      data,
+      select: contactSelect,
+    });
+    await logProfileChange(tx, userId, profileId, "emergencyContacts");
+    return updated;
   });
 }

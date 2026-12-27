@@ -1,4 +1,9 @@
-import type { AuditAction, Prisma, PrismaClient, Role } from "../../generated/prisma/client.js";
+import {
+  AuditAction,
+  Role,
+  type Prisma,
+  type PrismaClient,
+} from "../../generated/prisma/client.js";
 
 type Db = PrismaClient | Prisma.TransactionClient;
 
@@ -24,5 +29,18 @@ export function writeAudit(
       ...(e.disclosedAttributes ? { disclosedAttributes: e.disclosedAttributes } : {}),
       ipAddress: e.ipAddress ?? null,
     },
+  });
+}
+
+// Shortcut: the patient changed part of their own medical profile.
+// Only the FIELD NAME is stored, never the values.
+export function logProfileChange(db: Db, userId: string, profileId: string, field: string) {
+  return writeAudit(db, {
+    actorId: userId,
+    actorRole: Role.GENERAL_USER,
+    actionType: AuditAction.UPDATE_PROFILE,
+    targetEntity: "medical_profile",
+    targetRecordId: profileId,
+    disclosedAttributes: [field],
   });
 }

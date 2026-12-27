@@ -1,5 +1,6 @@
 import { prisma } from "../../config/prisma.js";
 import { AppError } from "../../common/errors/AppError.js";
+import { logProfileChange } from "../audit/audit.writer.js";
 
 async function getProfileId(userId: string): Promise<string> {
   const profile = await prisma.medicalProfile.findUnique({
@@ -24,19 +25,27 @@ export async function addAllergy(userId: string, allergyId: string) {
   const exists = await prisma.allergyCatalog.count({ where: { id: allergyId } });
   if (!exists) throw new AppError(404, "Allergy not found in catalog");
 
-  await prisma.profileAllergy.createMany({
-    data: [{ profileId, allergyCatalogId: allergyId }],
-    skipDuplicates: true,
+  await prisma.$transaction(async (tx) => {
+    const { count } = await tx.profileAllergy.createMany({
+      data: [{ profileId, allergyCatalogId: allergyId }],
+      skipDuplicates: true,
+    });
+    // log only if something really changed (not a duplicate add)
+    if (count > 0) await logProfileChange(tx, userId, profileId, "allergies");
   });
   return listAllergies(profileId);
 }
 
 export async function removeAllergy(userId: string, allergyId: string) {
   const profileId = await getProfileId(userId);
-  const { count } = await prisma.profileAllergy.deleteMany({
-    where: { profileId, allergyCatalogId: allergyId },
+
+  await prisma.$transaction(async (tx) => {
+    const { count } = await tx.profileAllergy.deleteMany({
+      where: { profileId, allergyCatalogId: allergyId },
+    });
+    if (count === 0) throw new AppError(404, "Allergy is not in your profile");
+    await logProfileChange(tx, userId, profileId, "allergies");
   });
-  if (count === 0) throw new AppError(404, "Allergy is not in your profile");
   return listAllergies(profileId);
 }
 
@@ -56,19 +65,26 @@ export async function addCondition(userId: string, conditionId: string) {
   const exists = await prisma.chronicConditionCatalog.count({ where: { id: conditionId } });
   if (!exists) throw new AppError(404, "Condition not found in catalog");
 
-  await prisma.profileChronicCondition.createMany({
-    data: [{ profileId, conditionCatalogId: conditionId }],
-    skipDuplicates: true,
+  await prisma.$transaction(async (tx) => {
+    const { count } = await tx.profileChronicCondition.createMany({
+      data: [{ profileId, conditionCatalogId: conditionId }],
+      skipDuplicates: true,
+    });
+    if (count > 0) await logProfileChange(tx, userId, profileId, "chronicConditions");
   });
   return listConditions(profileId);
 }
 
 export async function removeCondition(userId: string, conditionId: string) {
   const profileId = await getProfileId(userId);
-  const { count } = await prisma.profileChronicCondition.deleteMany({
-    where: { profileId, conditionCatalogId: conditionId },
+
+  await prisma.$transaction(async (tx) => {
+    const { count } = await tx.profileChronicCondition.deleteMany({
+      where: { profileId, conditionCatalogId: conditionId },
+    });
+    if (count === 0) throw new AppError(404, "Condition is not in your profile");
+    await logProfileChange(tx, userId, profileId, "chronicConditions");
   });
-  if (count === 0) throw new AppError(404, "Condition is not in your profile");
   return listConditions(profileId);
 }
 
@@ -90,18 +106,25 @@ export async function addMedication(userId: string, medicationId: string) {
   const exists = await prisma.medicationCatalog.count({ where: { id: medicationId } });
   if (!exists) throw new AppError(404, "Medication not found in catalog");
 
-  await prisma.profileMedication.createMany({
-    data: [{ profileId, medicationCatalogId: medicationId }],
-    skipDuplicates: true,
+  await prisma.$transaction(async (tx) => {
+    const { count } = await tx.profileMedication.createMany({
+      data: [{ profileId, medicationCatalogId: medicationId }],
+      skipDuplicates: true,
+    });
+    if (count > 0) await logProfileChange(tx, userId, profileId, "medications");
   });
   return listMedications(profileId);
 }
 
 export async function removeMedication(userId: string, medicationId: string) {
   const profileId = await getProfileId(userId);
-  const { count } = await prisma.profileMedication.deleteMany({
-    where: { profileId, medicationCatalogId: medicationId },
+
+  await prisma.$transaction(async (tx) => {
+    const { count } = await tx.profileMedication.deleteMany({
+      where: { profileId, medicationCatalogId: medicationId },
+    });
+    if (count === 0) throw new AppError(404, "Medication is not in your profile");
+    await logProfileChange(tx, userId, profileId, "medications");
   });
-  if (count === 0) throw new AppError(404, "Medication is not in your profile");
   return listMedications(profileId);
 }
