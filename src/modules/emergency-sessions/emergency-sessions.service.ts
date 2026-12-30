@@ -5,6 +5,7 @@ import {
   Role,
   SessionStatus,
   TriggerSource,
+  type Prisma,
 } from "../../generated/prisma/client.js";
 import { prisma } from "../../config/prisma.js";
 import { env } from "../../config/env.js";
@@ -15,6 +16,7 @@ import type { ScanInput, SosInput } from "./emergency-sessions.schemas.js";
 import { sendToNextHospital } from "../hospital-routing/hospital-routing.service.js";
 
 type Viewer = { id: string; roles: Role[] };
+type AuditDb = Pick<Prisma.TransactionClient, "auditLog">;
 
 const OPEN_STATUSES: SessionStatus[] = [SessionStatus.ACTIVE, SessionStatus.IN_TRANSIT];
 
@@ -28,10 +30,9 @@ const ROLE_PRIORITY: Role[] = [
 const pickActorRole = (roles: Role[]): Role | null =>
   ROLE_PRIORITY.find((r) => roles.includes(r)) ?? null;
 
-// Returns true if a hospital has been asked (now or before)
-async function routeSafely(sessionId: string): Promise<boolean> {
+// True if a hospital has already been asked (pending or accepted). Does NOT send anything.
+async function hospitalAlreadyAsked(sessionId: string): Promise<boolean> {
   try {
-    if (await sendToNextHospital(sessionId)) return true;
     const count = await prisma.sessionHospitalRequest.count({
       where: {
         sessionId,
@@ -40,11 +41,27 @@ async function routeSafely(sessionId: string): Promise<boolean> {
     });
     return count > 0;
   } catch (err) {
+    console.error("Hospital request check failed", err);
+    return false;
+  }
+}
+
+// Sends the session to the next hospital if needed.
+// Returns true if a hospital has been asked (now or before).
+async function routeSafely(sessionId: string): Promise<boolean> {
+  try {
+    if (await sendToNextHospital(sessionId)) return true;
+    return await hospitalAlreadyAsked(sessionId);
+  } catch (err) {
     // routing failure must never block the emergency itself
     console.error("Hospital routing failed", err);
     return false;
   }
 }
+
+// ---------------------------------------------------------------------------
+// QR scan
+// ---------------------------------------------------------------------------
 
 export async function scan(input: ScanInput, viewer: Viewer | undefined, ip: string | undefined) {
   if (!viewer && !input.deviceId) {
@@ -157,14 +174,34 @@ export async function scan(input: ScanInput, viewer: Viewer | undefined, ip: str
     return current;
   });
 
-  const hospitalRequested = await routeSafely(session.id);
+  // Security review H2: the location of an ANONYMOUS scan is untrusted (it can be forged),
+  // so an anonymous scan never contacts a hospital by itself. It only reports whether a
+  // hospital was already asked (e.g. by the patient's own SOS). Logged-in scanners are
+  // accountable, so they can still trigger routing.
+  const hospitalRequested = viewer
+    ? await routeSafely(session.id)
+    : await hospitalAlreadyAsked(session.id);
 
   return { session, disclosedFields, patient, hospitalRequested };
 }
 
-//////////////////////////////////////
+// ---------------------------------------------------------------------------
 // SOS Button
-/////////////////////////////////////
+// ---------------------------------------------------------------------------
+
+// The SOS press is ALWAYS recorded, even if it reuses an existing session
+const logSos = (db: AuditDb, userId: string, sessionId: string, ip: string | undefined) =>
+  db.auditLog.create({
+    data: {
+      actorId: userId,
+      actorRole: Role.GENERAL_USER,
+      actionType: AuditAction.SOS_TRIGGER,
+      targetEntity: "user",
+      targetRecordId: userId,
+      sessionId,
+      ipAddress: ip ?? null,
+    },
+  });
 
 export async function triggerSos(input: SosInput, userId: string, ip: string | undefined) {
   const existing = await prisma.emergencySession.findFirst({
@@ -173,13 +210,50 @@ export async function triggerSos(input: SosInput, userId: string, ip: string | u
       status: { in: OPEN_STATUSES },
       expiresAt: { gt: new Date() },
     },
-    select: { id: true, expiresAt: true },
+    orderBy: { createdAt: "desc" },
+    select: { id: true, status: true, triggerSource: true, expiresAt: true },
   });
+
   if (existing) {
+    // A hospital already accepted: do not move the session, only record the press
+    if (existing.status !== SessionStatus.ACTIVE) {
+      await logSos(prisma, userId, existing.id, ip);
+      return {
+        session: { id: existing.id, expiresAt: existing.expiresAt },
+        alreadyActive: true,
+        hospitalRequested: true,
+      };
+    }
+
+    // ACTIVE session: the patient's own SOS takes priority. Use the patient's location.
+    // If an anonymous scan opened it, its location was untrusted: take the session over
+    // and discard hospital requests that were computed from that location.
+    const fromScan = existing.triggerSource === TriggerSource.QR_SCAN;
+
+    await prisma.$transaction(async (tx) => {
+      await tx.emergencySession.update({
+        where: { id: existing.id },
+        data: {
+          latitude: input.latitude,
+          longitude: input.longitude,
+          ...(fromScan ? { triggerSource: TriggerSource.SOS_BUTTON } : {}),
+        },
+      });
+      if (fromScan) {
+        await tx.sessionHospitalRequest.deleteMany({ where: { sessionId: existing.id } });
+      }
+      await logSos(tx, userId, existing.id, ip);
+    });
+
     const hospitalRequested = await routeSafely(existing.id);
-    return { session: existing, alreadyActive: true, hospitalRequested };
+    return {
+      session: { id: existing.id, expiresAt: existing.expiresAt },
+      alreadyActive: true,
+      hospitalRequested,
+    };
   }
 
+  // No open session: create one
   const expiresAt = new Date(Date.now() + env.SESSION_TTL_MINUTES * 60_000);
 
   const session = await prisma.$transaction(async (tx) => {
@@ -194,19 +268,7 @@ export async function triggerSos(input: SosInput, userId: string, ip: string | u
       },
       select: { id: true, expiresAt: true },
     });
-
-    await tx.auditLog.create({
-      data: {
-        actorId: userId,
-        actorRole: Role.GENERAL_USER,
-        actionType: AuditAction.SOS_TRIGGER,
-        targetEntity: "user",
-        targetRecordId: userId,
-        sessionId: created.id,
-        ipAddress: ip ?? null,
-      },
-    });
-
+    await logSos(tx, userId, created.id, ip);
     return created;
   });
 
