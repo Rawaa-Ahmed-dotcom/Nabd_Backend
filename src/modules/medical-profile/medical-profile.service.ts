@@ -32,7 +32,6 @@ export async function getMyProfile(userId: string) {
           contactName: true,
           relationship: true,
           phoneNumber: true,
-          linkedUserId: true,
         },
       },
     },

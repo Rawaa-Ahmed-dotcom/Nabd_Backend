@@ -57,51 +57,6 @@ async function main() {
   }
   console.log(`Seeded ${hospitals.length} hospitals`);
 
-  // Test accounts: register them first, then this grants roles
-  const operator = await prisma.user.findUnique({
-    where: { email: "operator@nabd.test" },
-  });
-  if (operator) {
-    await prisma.userRole.upsert({
-      where: { userId_role: { userId: operator.id, role: "SYSTEM_OPERATOR" } },
-      update: {},
-      create: { userId: operator.id, role: "SYSTEM_OPERATOR" },
-    });
-    await prisma.user.update({
-      where: { id: operator.id },
-      data: { isVerified: true },
-    });
-    console.log("Operator ready");
-  }
-
-  const staff = await prisma.user.findUnique({
-    where: { email: "staff@nabd.test" },
-  });
-  if (staff) {
-    const hospital = await prisma.hospital.findUniqueOrThrow({
-      where: { licenseNumber: "SEED-H01" },
-    });
-    await prisma.userRole.upsert({
-      where: { userId_role: { userId: staff.id, role: "HOSPITAL_STAFF" } },
-      update: {},
-      create: { userId: staff.id, role: "HOSPITAL_STAFF" },
-    });
-    await prisma.hospitalStaffProfile.upsert({
-      where: { userId: staff.id },
-      update: { hospitalId: hospital.id },
-      create: {
-        userId: staff.id,
-        hospitalId: hospital.id,
-        department: "EMERGENCY_ER",
-        medicalLicenseId: "TEST-001",
-      },
-    });
-    await prisma.user.update({
-      where: { id: staff.id },
-      data: { isVerified: true },
-    });
-    console.log("Hospital staff ready");
-  }
 }
 
 main()

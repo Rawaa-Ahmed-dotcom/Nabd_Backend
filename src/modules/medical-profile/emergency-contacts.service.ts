@@ -7,12 +7,12 @@ import {
   type UpdateContactInput,
 } from "./emergency-contacts.schemas.js";
 
+// linkedUserId is internal: never returned to the client
 const contactSelect = {
   id: true,
   contactName: true,
   relationship: true,
   phoneNumber: true,
-  linkedUserId: true,
 } as const;
 
 async function getProfileId(userId: string): Promise<string> {
@@ -37,17 +37,9 @@ export async function addContacts(userId: string, input: AddContactsInput) {
     throw new AppError(400, `A maximum of ${MAX_EMERGENCY_CONTACTS} emergency contacts is allowed`);
   }
 
-  // If the phone belongs to a registered user, link the accounts (push instead of SMS)
-  const registered = await prisma.user.findMany({
-    where: { phoneNumber: { in: input.contacts.map((c) => c.phoneNumber) } },
-    select: { id: true, phoneNumber: true },
-  });
-  const userByPhone = new Map(
-    registered
-      .filter((u) => u.id !== userId && u.phoneNumber)
-      .map((u) => [u.phoneNumber as string, u.id]),
-  );
-
+  // Security review H3: we do NOT auto-link a contact to a registered account.
+  // Phone ownership is not verified yet, so linking could let an attacker receive
+  // another person's emergency alerts. Linking comes back after OTP verification.
   await prisma.$transaction(async (tx) => {
     await tx.emergencyContact.createMany({
       data: input.contacts.map((c) => ({
@@ -55,7 +47,7 @@ export async function addContacts(userId: string, input: AddContactsInput) {
         contactName: c.contactName,
         relationship: c.relationship,
         phoneNumber: c.phoneNumber,
-        linkedUserId: userByPhone.get(c.phoneNumber) ?? null,
+        linkedUserId: null,
       })),
     });
     await logProfileChange(tx, userId, profileId, "emergencyContacts");
@@ -99,14 +91,10 @@ export async function updateContact(
   if (input.contactName !== undefined) data.contactName = input.contactName;
   if (input.relationship !== undefined) data.relationship = input.relationship;
 
-  // If the phone changed, re-link to a registered user (or clear the link)
+  // If the phone changed, clear any old link (the new number is not verified)
   if (input.phoneNumber !== undefined && input.phoneNumber !== contact.phoneNumber) {
     data.phoneNumber = input.phoneNumber;
-    const registered = await prisma.user.findFirst({
-      where: { phoneNumber: input.phoneNumber, id: { not: userId } },
-      select: { id: true },
-    });
-    data.linkedUserId = registered?.id ?? null;
+    data.linkedUserId = null;
   }
 
   return prisma.$transaction(async (tx) => {
